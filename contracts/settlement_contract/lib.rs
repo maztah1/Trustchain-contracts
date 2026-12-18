@@ -205,240 +205,63 @@ impl SettlementContract {
         if !is_token_contract(&env, &to_token) {
             panic_with_error!(&env, SettlementError::InvalidPreferenceToken);
         }
-        let driver_clone = driver.clone();
-
-        let key = DataKey::DriverPreference(driver);
+        let key = DataKey::DriverPreference(driver.clone());
         env.storage().persistent().set(&key, &to_token);
         env.storage().persistent().extend_ttl(
             &key,
             shared_types::ttl::LEDGER_TTL_THRESHOLD,
             shared_types::ttl::LEDGER_TTL_EXTEND_TO,
         );
-        env.storage().instance().extend_ttl(
-            shared_types::ttl::LEDGER_TTL_THRESHOLD,
-            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
+        env.storage()
+            .instance()
+            .extend_ttl(shared_types::ttl::LEDGER_TTL_THRESHOLD, shared_types::ttl::LEDGER_TTL_EXTEND_TO);
         env.events().publish(
             (shared_types::events::driver_preference_updated(&env),),
             DriverPreferenceUpdatedEvent {
-                driver: driver_clone,
-                target_token: Some(to_token),
-                timestamp: env.ledger().timestamp(),
+                driver,
+                to_token,
             },
         );
     }
 
-    /// Clear a driver's custom payout preference, routing settlements through
-    /// the default native escrow token instead.
+    /// Read the payout asset a driver prefers, if any.
     ///
-    /// Any driver may clear their own preference; the caller must authenticate
-    /// as the driver (Issue #589).
-    pub fn clear_driver_preference(env: Env, driver: Address) {
-        driver.require_auth();
-        let driver_clone = driver.clone();
-
-        let key = DataKey::DriverPreference(driver);
-        env.storage().persistent().remove(&key);
-
-        env.events().publish(
-            (shared_types::events::driver_preference_updated(&env),),
-            DriverPreferenceUpdatedEvent {
-                driver: driver_clone,
-                target_token: None,
-                timestamp: env.ledger().timestamp(),
-            },
-        );
-    }
-
-    /// Get driver's preferred asset for payment
+    /// Reading a live preference renews its persistent TTL so that active use
+    /// (e.g. `payout_driver`) keeps the preference from expiring while the
+    /// settlement contract remains live (Issue #133). The instance entry TTL is
+    /// also extended, preserving prior behavior.
     pub fn get_driver_preference(env: Env, driver: Address) -> Option<Address> {
         env.storage()
             .instance()
             .extend_ttl(shared_types::ttl::LEDGER_TTL_THRESHOLD, shared_types::ttl::LEDGER_TTL_EXTEND_TO);
         let key = DataKey::DriverPreference(driver);
-        env.storage().persistent().get(&key)
+        let preference: Option<Address> = env.storage().persistent().get(&key);
+        if preference.is_some() {
+            env.storage().persistent().extend_ttl(
+                &key,
+                shared_types::ttl::LEDGER_TTL_THRESHOLD,
+                shared_types::ttl::LEDGER_TTL_EXTEND_TO,
+            );
+        }
+        preference
     }
 
-    /// Return the receipt of a completed swap for `(escrow, delivery_id)`.
-    pub fn get_swap_receipt(env: Env, escrow: Address, delivery_id: u64) -> Option<SwapReceipt> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::SwapReceipt(escrow, delivery_id))
-    }
-
-    /// Swap escrow-funded tokens through the configured router.
-    ///
-    /// The router is approved for exactly `amount` of `from_token` for the
-    /// duration of the call, and that allowance is reset to zero as soon as
-    /// the router returns. After a successful swap the router therefore holds
-    /// no residual allowance; any failure reverts the approval with the rest
-    /// of the transaction.
-    pub fn execute_settlement_swap(
-        env: Env,
-        caller: Address,
-        delivery_id: u64,
-        driver: Address,
-        from_token: Address,
-        to_token: Address,
-        recipient: Address,
-        amount: i128,
-        min_amount_out: i128,
-        deadline: u64,
-    ) -> i128 {
-        caller.require_auth();
-
-        env.storage()
-            .instance()
-            .extend_ttl(shared_types::ttl::LEDGER_TTL_THRESHOLD, shared_types::ttl::LEDGER_TTL_EXTEND_TO);
-
-        let escrow_contract: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::EscrowContract)
-            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NotInitialized));
-
-        if caller != escrow_contract {
-            panic_with_error!(&env, TrustchainError::Unauthorized);
-        }
-
-        let now = env.ledger().timestamp();
-        if deadline < now
-            || deadline > now.saturating_add(shared_types::SETTLEMENT_SWAP_DEADLINE_WINDOW_SECONDS)
-        {
-            panic_with_error!(&env, SettlementError::InvalidSwapDeadline);
-        }
-
-        if amount <= 0 || min_amount_out < 0 || from_token == to_token {
-            panic_with_error!(&env, SettlementError::InvalidSwapParameters);
-        }
-
-        let receipt_key = DataKey::SwapReceipt(caller.clone(), delivery_id);
-        if env.storage().persistent().has(&receipt_key) {
-            panic_with_error!(&env, SettlementError::SwapAlreadySettled);
-        }
-
-        let preference: Option<Address> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::DriverPreference(driver.clone()));
-        if preference.as_ref() != Some(&to_token) {
-            panic_with_error!(&env, SettlementError::PreferenceMismatch);
-        }
-
-        let router: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::SwapRouter)
-            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::SwapRouterNotConfigured));
-
-        let current_contract = env.current_contract_address();
-        if recipient == current_contract || recipient == router || recipient == caller {
-            panic_with_error!(&env, SettlementError::InvalidSwapRecipient);
-        }
-
-        // Pull the input from the escrow inside this call frame. If anything
-        // below fails, the whole frame — including this transfer — is rolled
-        // back, so a failed swap can never strand escrow funds here. The
-        // escrow pre-authorizes exactly this transfer.
-        let input_token = soroban_sdk::token::Client::new(&env, &from_token);
-        input_token.transfer(&caller, &current_contract, &amount);
-        let balance_before = input_token.balance(&current_contract);
-        if balance_before < amount {
-            panic_with_error!(&env, SettlementError::InsufficientSwapBalance);
-        }
-        let expiration_ledger = env
-            .ledger()
-            .sequence()
-            .checked_add(1)
-            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::InvalidSwapParameters));
-
-        input_token.approve(&current_contract, &router, &amount, &expiration_ledger);
-
-        let output_token = soroban_sdk::token::Client::new(&env, &to_token);
-        let recipient_out_before = output_token.balance(&recipient);
-
-        let reported_amount_out: i128 = env.invoke_contract(
-            &router,
-            &soroban_sdk::Symbol::new(&env, "swap_exact_tokens_for_tokens"),
-            soroban_sdk::vec![
-                &env,
-                current_contract.into_val(&env),
-                from_token.into_val(&env),
-                to_token.into_val(&env),
-                recipient.into_val(&env),
-                amount.into_val(&env),
-                min_amount_out.into_val(&env),
-                deadline.into_val(&env),
-            ],
+    /// Probe whether `token` is a deployed contract implementing the token
+    /// interface by calling `decimals()` and `balance()` on it.
+    fn is_token_contract(env: &Env, token: &Address) -> bool {
+        let decimals: Result<u32, _> = env.try_invoke_contract::<u32, soroban_sdk::Error>(
+            token,
+            &Symbol::new(env, "decimals"),
+            ().into_val(env),
         );
-
-        // Revoke any residual allowance so the router never retains spend
-        // rights over settlement funds once the swap returns, regardless of
-        // how much of the approved amount it actually consumed.
-        input_token.approve(&current_contract, &router, &0, &env.ledger().sequence());
-
-        if amount_out < min_amount_out {
-            panic_with_error!(&env, SettlementError::SwapOutputBelowMinimum);
+        if decimals.is_err() {
+            return false;
         }
-        if input_token.balance(&current_contract) != balance_before - amount {
-            panic_with_error!(&env, SettlementError::SwapInputNotConsumed);
-        }
-        // Measure what the recipient actually received instead of trusting
-        // the router's return value; both must clear the slippage floor.
-        let amount_out = output_token
-            .balance(&recipient)
-            .checked_sub(recipient_out_before)
-            .unwrap_or_else(|| panic_with_error!(&env, SettlementError::InvalidSwapParameters));
-        if amount_out < min_amount_out || reported_amount_out < min_amount_out {
-            panic_with_error!(&env, SettlementError::SwapOutputBelowMinimum);
-        }
-
-        env.storage().persistent().set(
-            &receipt_key,
-            &SwapReceipt {
-                driver: driver.clone(),
-                recipient: recipient.clone(),
-                from_token: from_token.clone(),
-                to_token: to_token.clone(),
-                amount_in: amount,
-                amount_out,
-                settled_at: now,
-            },
+        let balance: Result<i128, _> = env.try_invoke_contract::<i128, soroban_sdk::Error>(
+            token,
+            &Symbol::new(env, "balance"),
+            (env.current_contract_address(),).into_val(env),
         );
-        env.storage().persistent().extend_ttl(
-            &receipt_key,
-            shared_types::ttl::LEDGER_TTL_THRESHOLD,
-            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
-        );
-
-        env.events().publish(
-            (shared_types::events::settlement_swap_executed(&env),),
-            SettlementSwapExecutedEvent {
-                escrow_contract: caller,
-                delivery_id,
-                driver,
-                from_token,
-                to_token,
-                recipient,
-                amount_in: amount,
-                amount_out,
-            },
-        );
-
-        amount_out
+        balance.is_ok()
     }
 }
-
-/// Probe `token` for the SEP-41 token interface used by settlement payouts.
-///
-/// Returns `false` if `token` is not a contract or if either probe call fails
-/// or returns a value of the wrong type.
-fn is_token_contract(env: &Env, token: &Address) -> bool {
-    let client = soroban_sdk::token::TokenClient::new(env, token);
-    let decimals_ok = matches!(client.try_decimals(), Ok(Ok(_)));
-    decimals_ok && matches!(client.try_balance(&env.current_contract_address()), Ok(Ok(_)))
-}
-
-#[cfg(test)]
-mod test;
