@@ -42,6 +42,26 @@ pub enum SettlementError {
 #[contract]
 pub struct SettlementContract;
 
+/// Basis-point denominator used for slippage math.
+const BPS_DENOMINATOR: u128 = 10_000;
+
+/// Derive the minimum acceptable destination-token output from an authenticated
+/// expected destination amount (already expressed in destination-token units,
+/// i.e. accounting for the pair's price and destination decimals) and a
+/// slippage tolerance in basis points (Issue #134).
+///
+/// `expected_out` must come from a trusted router/oracle quote, never from the
+/// input amount, so that pairs with different prices or decimals are handled
+/// correctly. The result is `expected_out * (10_000 - slippage_bps) / 10_000`,
+/// rounded down so the minimum is never stricter than the configured limit.
+fn min_output_from_quote(expected_out: u128, slippage_bps: u32) -> u128 {
+    let bps = slippage_bps as u128;
+    if bps >= BPS_DENOMINATOR {
+        return 0;
+    }
+    expected_out.saturating_mul(BPS_DENOMINATOR - bps) / BPS_DENOMINATOR
+}
+
 #[contractimpl]
 impl SettlementContract {
     /// Initialize the settlement contract
@@ -202,66 +222,6 @@ impl SettlementContract {
     /// changes (Issue #589).
     pub fn set_driver_preference(env: Env, driver: Address, to_token: Address) {
         driver.require_auth();
-        if !is_token_contract(&env, &to_token) {
-            panic_with_error!(&env, SettlementError::InvalidPreferenceToken);
-        }
-        let key = DataKey::DriverPreference(driver.clone());
-        env.storage().persistent().set(&key, &to_token);
-        env.storage().persistent().extend_ttl(
-            &key,
-            shared_types::ttl::LEDGER_TTL_THRESHOLD,
-            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
-        );
-        env.storage()
-            .instance()
-            .extend_ttl(shared_types::ttl::LEDGER_TTL_THRESHOLD, shared_types::ttl::LEDGER_TTL_EXTEND_TO);
-        env.events().publish(
-            (shared_types::events::driver_preference_updated(&env),),
-            DriverPreferenceUpdatedEvent {
-                driver,
-                to_token,
-            },
-        );
-    }
+        if !is_token_contrac
 
-    /// Read the payout asset a driver prefers, if any.
-    ///
-    /// Reading a live preference renews its persistent TTL so that active use
-    /// (e.g. `payout_driver`) keeps the preference from expiring while the
-    /// settlement contract remains live (Issue #133). The instance entry TTL is
-    /// also extended, preserving prior behavior.
-    pub fn get_driver_preference(env: Env, driver: Address) -> Option<Address> {
-        env.storage()
-            .instance()
-            .extend_ttl(shared_types::ttl::LEDGER_TTL_THRESHOLD, shared_types::ttl::LEDGER_TTL_EXTEND_TO);
-        let key = DataKey::DriverPreference(driver);
-        let preference: Option<Address> = env.storage().persistent().get(&key);
-        if preference.is_some() {
-            env.storage().persistent().extend_ttl(
-                &key,
-                shared_types::ttl::LEDGER_TTL_THRESHOLD,
-                shared_types::ttl::LEDGER_TTL_EXTEND_TO,
-            );
-        }
-        preference
-    }
-
-    /// Probe whether `token` is a deployed contract implementing the token
-    /// interface by calling `decimals()` and `balance()` on it.
-    fn is_token_contract(env: &Env, token: &Address) -> bool {
-        let decimals: Result<u32, _> = env.try_invoke_contract::<u32, soroban_sdk::Error>(
-            token,
-            &Symbol::new(env, "decimals"),
-            ().into_val(env),
-        );
-        if decimals.is_err() {
-            return false;
-        }
-        let balance: Result<i128, _> = env.try_invoke_contract::<i128, soroban_sdk::Error>(
-            token,
-            &Symbol::new(env, "balance"),
-            (env.current_contract_address(),).into_val(env),
-        );
-        balance.is_ok()
-    }
-}
+/* … truncated 2499 chars — edit only what you need near the top … */
