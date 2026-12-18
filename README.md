@@ -419,3 +419,6 @@ Built with ❤️ by the Trustchain Team | Powered by Stellar Soroban
 
 <!-- handsoff-issue-223 -->
 - #223: Preserve authorization for identity peers that share an address
+
+<!-- handsoff-issue-224 -->
+- #224: Renew returning user profiles without resetting registration history
