@@ -165,89 +165,40 @@ export class IdentityReputationClient {
   }
 }
 
+/**
+ * Decode a raw driver-status value into a known `DriverStatus` variant.
+ *
+ * Fails closed: only explicitly supported variants decode; any other value
+ * (including `null`, malformed strings, or future variants) throws so a
+ * serialization change cannot be silently interpreted as an active driver.
+ */
+export function decodeDriverStatus(raw: unknown): DriverStatus {
+  switch (raw) {
+    case DriverStatus.Active:
+      return DriverStatus.Active;
+    case DriverStatus.Suspended:
+      return DriverStatus.Suspended;
+    default:
+      throw new Error(`Unknown driver status value: ${String(raw)}`);
+  }
+}
+
+function decodeDriverProfile(raw: unknown): DriverProfile {
+  const record = raw as Record<string, unknown>;
+  return {
+    ...(record as unknown as DriverProfile),
+    status: decodeDriverStatus(record.status),
+  };
+}
+
+function decodeUserProfile(raw: unknown): UserProfile {
+  return raw as UserProfile;
+}
+
+function decodeReputationConfig(raw: unknown): ReputationConfig {
+  return raw as ReputationConfig;
+}
+
 function mapConfig(config: ReputationConfig): ScVal {
-  return map([
-    ['base_points', u32(config.basePoints)],
-    ['heavy_cargo_points', u32(config.heavyCargoPoints)],
-    ['fragile_points', u32(config.fragilePoints)],
-  ]);
-}
-
-function decodeReputationConfig(value: unknown): ReputationConfig {
-  const config = value as Record<string, unknown>;
-  return {
-    basePoints: Number(config.base_points ?? 0),
-    heavyCargoPoints: Number(config.heavy_cargo_points ?? 0),
-    fragilePoints: Number(config.fragile_points ?? 0),
-  };
-}
-
-function decodeUserProfile(value: unknown): UserProfile {
-  const profile = value as Record<string, unknown>;
-  return {
-    address: String(profile.address),
-    registeredAt: Number(profile.registered_at ?? 0),
-  };
-}
-
-function decodeDriverProfile(value: unknown): DriverProfile {
-  const profile = value as Record<string, unknown>;
-  return {
-    address: String(profile.address),
-    deliveriesCompleted: Number(profile.deliveries_completed ?? 0),
-    reputationScore: Number(profile.reputation_score ?? 0),
-    registeredAt: Number(profile.registered_at ?? 0),
-    kycVerified: Boolean(profile.kyc_verified),
-    status: decodeDriverStatus(profile.status),
-  };
-}
-
-function decodeDriverStatus(value: unknown): DriverStatus {
-  const status = String(value ?? '');
-  return status === DriverStatus.Suspended
-    ? DriverStatus.Suspended
-    : DriverStatus.Active;
-}
-
-/**
- * Decodes the data emitted by `increase_reputation`.
- *
- * Consumers must use `appliedDelta` (the actual before/after score difference)
- * rather than `requestedPoints` when reconstructing on-chain reputation, since
- * the score is capped at MAX_REPUTATION.
- */
-export function decodeReputationIncreasedEvent(value: unknown): ReputationIncreasedEvent {
-  const event = value as Record<string, unknown>;
-  const requestedPoints = Number(event.requested_points ?? event.points ?? 0);
-  const oldScore = Number(event.old_score ?? 0);
-  const newScore = Number(event.new_score ?? oldScore);
-  return {
-    driver: String(event.driver),
-    deliveryId: Number(event.delivery_id ?? 0),
-    requestedPoints,
-    appliedDelta: Number(event.applied_delta ?? newScore - oldScore),
-    oldScore,
-    newScore,
-  };
-}
-
-/**
- * Decodes the data emitted by `award_reputation`.
- *
- * Consumers must use `appliedDelta` (the actual before/after score difference)
- * rather than `requestedPoints` when reconstructing on-chain reputation, since
- * the score is capped at MAX_REPUTATION.
- */
-export function decodeReputationAwardedEvent(value: unknown): ReputationAwardedEvent {
-  const event = value as Record<string, unknown>;
-  const requestedPoints = Number(event.requested_points ?? event.points ?? 0);
-  const oldScore = Number(event.old_score ?? 0);
-  const newScore = Number(event.new_score ?? oldScore);
-  return {
-    driver: String(event.driver),
-    requestedPoints,
-    appliedDelta: Number(event.applied_delta ?? newScore - oldScore),
-    oldScore,
-    newScore,
-  };
+  return map(config as unknown as Record<string, ScVal>);
 }

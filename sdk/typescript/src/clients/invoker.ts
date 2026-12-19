@@ -109,16 +109,52 @@ export function findExpiringPersistentKeys(
     .map((entry) => entry.key);
 }
 
-function abortError(): Error {
+export type ObservationInterruptionStatus = 'timeout' | 'aborted';
+
+export interface ObservationErrorDetails {
+  /** Hash of the submitted transaction, if submission occurred before interruption. */
+  hash?: string;
+  /** Whether the observation window closed due to timeout or caller abort. */
+  status: ObservationInterruptionStatus;
+  /** True when the transaction was submitted and its final result is unknown. */
+  resultUnknown: boolean;
+}
+
+/**
+ * Thrown when a submitted invocation cannot be observed to completion.
+ * Callers can use `hash` to reconcile the operation later via the RPC.
+ */
+export class TransactionObservationError extends Error {
+  readonly hash?: string;
+  readonly status: ObservationInterruptionStatus;
+  readonly resultUnknown: boolean;
+
+  constructor(message: string, details: ObservationErrorDetails) {
+    super(message);
+    this.name = 'TransactionObservationError';
+    this.hash = details.hash;
+    this.status = details.status;
+    this.resultUnknown = details.resultUnknown;
+  }
+}
+
+function abortError(hash?: string): Error {
+  if (hash !== undefined) {
+    return new TransactionObservationError('Contract invocation was aborted', {
+      hash,
+      status: 'aborted',
+      resultUnknown: true,
+    });
+  }
   const error = new Error('Contract invocation was aborted');
   error.name = 'AbortError';
   return error;
 }
 
-function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+function delay(milliseconds: number, signal?: AbortSignal, hash?: string): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(abortError());
+      reject(abortError(hash));
       return;
     }
 
@@ -129,7 +165,7 @@ function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
     const onAbort = () => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
-      reject(abortError());
+      reject(abortError(hash));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -139,11 +175,12 @@ function awaitPollResult<T>(
   request: Promise<T>,
   timeoutMs: number,
   timeoutMessage: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  hash?: string
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(abortError());
+      reject(abortError(hash));
       return;
     }
 
@@ -152,14 +189,70 @@ function awaitPollResult<T>(
       signal?.removeEventListener('abort', onAbort);
       complete();
     };
-    const timer = setTimeout(() => finish(() => reject(new Error(timeoutMessage))), timeoutMs);
-    const onAbort = () => finish(() => reject(abortError()));
+    const timer = setTimeout(
+      () =>
+        finish(() =>
+          reject(
+            hash !== undefined
+              ? new TransactionObservationError(timeoutMessage, {
+                  hash,
+                  status: 'timeout',
+                  resultUnknown: true,
+                })
+              : new Error(timeoutMessage)
+          )
+        ),
+      timeoutMs
+    );
+    const onAbort = () => finish(() => reject(abortError(hash)));
     signal?.addEventListener('abort', onAbort, { once: true });
     request.then(
       (result) => finish(() => resolve(result)),
       (error: unknown) => finish(() => reject(error))
     );
   });
+}
+
+type SubmissionOutcome =
+  | { kind: 'pending'; hash: string }
+  | { kind: 'duplicate'; hash: string }
+  | { kind: 'retryable'; status: string }
+  | { kind: 'error'; errorResult?: xdr.TransactionResult };
+
+function classifySubmission(
+  submitted: SorobanRpc.Api.SendTransactionResponse
+): SubmissionOutcome {
+  switch (submitted.status) {
+    case 'PENDING':
+      return { kind: 'pending', hash: submitted.hash };
+    case 'DUPLICATE':
+      return { kind: 'duplicate', hash: submitted.hash };
+    case 'TRY_AGAIN_LATER':
+      return { kind: 'retryable', status: submitted.status };
+    case 'ERROR':
+      return { kind: 'error', errorResult: submitted.errorResult };
+    default: {
+      const exhaustive: never = submitted.status;
+      throw new Error(`Unhandled Soroban submission status: ${String(exhaustive)}`);
+    }
+  }
+}
+
+export type InvocationIntent = 'read' | 'write';
+
+export interface SimulationResult {
+  simulated: true;
+  submitted: false;
+  value: unknown;
+}
+
+export function isSimulationResult(value: unknown): value is SimulationResult {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { simulated?: unknown }).simulated === true &&
+    (value as { submitted?: unknown }).submitted === false
+  );
 }
 
 export class ContractInvoker {
@@ -171,7 +264,34 @@ export class ContractInvoker {
     this.defaults = defaults;
   }
 
+  /**
+   * Resolve the effective source account from constructor defaults plus
+   * per-call overrides, matching the defaults-and-overrides model used by
+   * {@link ContractInvoker.call}. Admin operations use this to select the
+   * actor without requiring the account to be repeated on every call.
+   */
+  resolveSourceAccount(options: ContractInvokeOptions = {}): string | undefined {
+    return options.sourceAccount ?? this.defaults.sourceAccount;
+  }
+
   async call(
+    functionName: string,
+    args: ScVal[],
+    options: ContractInvokeOptions = {}
+  ): Promise<unknown> {
+    return this.invoke('write', functionName, args, options);
+  }
+
+  async read(
+    functionName: string,
+    args: ScVal[],
+    options: ContractInvokeOptions = {}
+  ): Promise<unknown> {
+    return this.invoke('read', functionName, args, options);
+  }
+
+  private async invoke(
+    intent: InvocationIntent,
     functionName: string,
     args: ScVal[],
     options: ContractInvokeOptions = {}
@@ -195,8 +315,16 @@ export class ContractInvoker {
     if (SorobanRpc.Api.isSimulationError(simulation)) {
       throw new Error(formatSorobanError('Soroban simulation failed', simulation.error));
     }
-    if (!config.signer) {
+    if (intent === 'read') {
       return simulation.result?.retval ? native(simulation.result.retval) : undefined;
+    }
+    if (!config.signer) {
+      throw new Error(
+        formatSorobanError(
+          'Missing signer',
+          'a signer is required to submit a transaction; configure config.signer or use read() to simulate'
+        )
+      );
     }
 
     const expiringKeys = await this.expiringFootprintKeys(
@@ -209,16 +337,7 @@ export class ContractInvoker {
         server,
         accountId,
         networkPassphrase,
-        simulation.transactionData,
-        expiringKeys,
-        config
-      );
-      transaction = await buildTransaction();
-      simulation = await server.simulateTransaction(transaction);
-      if (SorobanRpc.Api.isSimulationError(simulation)) {
-        throw new Error(formatSorobanError('Soroban simulation failed', simulation.error));
-      }
-    }
+      
 
     const prepared = SorobanRpc.assembleTransaction(transaction, simulation).build();
     prepared.sign(config.signer);
@@ -262,82 +381,3 @@ export class ContractInvoker {
     const ledgerEntries = await server.getLedgerEntries(...candidates);
     return findExpiringPersistentKeys(ledgerEntries.entries, ledgerEntries.latestLedger, threshold);
   }
-
-  private async extendFootprintTtl(
-    server: SorobanRpc.Server,
-    accountId: string,
-    networkPassphrase: string,
-    transactionData: SorobanDataBuilder,
-    keys: xdr.LedgerKey[],
-    config: ContractInvokeOptions
-  ): Promise<void> {
-    const extendTo = config.ttlExtendToLedgers ?? DEFAULT_TTL_EXTEND_TO_LEDGERS;
-    const account = await server.getAccount(accountId);
-    const ttlTransaction = new TransactionBuilder(account, {
-      fee: config.fee ?? '100000',
-      networkPassphrase,
-    })
-      .setTimeout(config.timeoutSeconds ?? 30)
-      .addOperation(Operation.extendFootprintTtl({ extendTo }))
-      .setSorobanData(
-        new SorobanDataBuilder(transactionData.build())
-          .setFootprint(keys, [])
-          .build()
-      )
-      .build();
-    ttlTransaction.sign(config.signer!);
-    const submitted = await server.sendTransaction(ttlTransaction);
-    if (submitted.status === 'ERROR') {
-      throw new Error(
-        formatSorobanError(
-          'TTL extension submission failed',
-          submitted.errorResult?.toString() ?? 'unknown error'
-        )
-      );
-    }
-    if (submitted.status === 'PENDING') {
-      await this.waitForResult(server, submitted.hash, config);
-    }
-  }
-
-  private async waitForResult(
-    server: SorobanRpc.Server,
-    hash: string,
-    config: ContractInvokeOptions
-  ): Promise<unknown> {
-    const timeoutMs = config.pollTimeoutMs ?? 30_000;
-    const intervalMs = config.pollIntervalMs ?? 1_000;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (config.signal?.aborted) {
-        throw abortError();
-      }
-      const result = await awaitPollResult(
-        server.getTransaction(hash),
-        Math.max(deadline - Date.now(), 0),
-        'Timed out waiting for transaction result',
-        config.signal
-      );
-      if (result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
-        return result.returnValue ? native(result.returnValue) : undefined;
-      }
-      if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
-        throw new Error(formatSorobanError('Soroban transaction failed', result.resultXdr?.toString() ?? 'unknown error'));
-      }
-      await delay(intervalMs, config.signal);
-    }
-    throw new Error('Timed out waiting for transaction result');
-  }
-
-  private server(config: ContractInvokeOptions): SorobanRpc.Server {
-    const rpcUrl = this.require(config.rpcUrl, 'rpcUrl');
-    return new SorobanRpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith('http://') });
-  }
-
-  private require<T>(value: T | undefined, name: string): T {
-    if (value === undefined) {
-      throw new Error(`Missing required option: ${name}`);
-    }
-    return value;
-  }
-}

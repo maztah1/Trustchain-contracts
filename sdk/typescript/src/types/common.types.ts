@@ -52,6 +52,24 @@ export enum DriverStatus {
   Suspended = 'Suspended',
 }
 
+/**
+ * Decode a raw driver-status value into a known `DriverStatus` variant.
+ *
+ * Fails closed: only explicitly supported variants decode; any other value
+ * (including `null`, malformed strings, or future variants) throws rather than
+ * being interpreted as an active driver.
+ */
+export function decodeDriverStatus(value: unknown): DriverStatus {
+  switch (value) {
+    case DriverStatus.Active:
+      return DriverStatus.Active;
+    case DriverStatus.Suspended:
+      return DriverStatus.Suspended;
+    default:
+      throw new Error(`Unknown driver status: ${String(value)}`);
+  }
+}
+
 export interface ProtocolConfig {
   token: string;
   platformFeeBps: number;
@@ -60,7 +78,7 @@ export interface ProtocolConfig {
 }
 
 export interface EscrowRecord {
-  deliveryId: number;
+  deliveryId: bigint;
   sender: string;
   recipient: string;
   driver: string;

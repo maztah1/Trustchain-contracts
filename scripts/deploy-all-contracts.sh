@@ -128,31 +128,43 @@ if [ "$DRY_RUN" = true ]; then
 fi
 
 # Deploy function
+# Issue #150: progress/status text goes to stderr so that stdout carries only
+# the raw contract ID. Callers capture stdout via $(deploy_contract ...) and
+# persist it into contract-ids-$NETWORK.json, so any status text on stdout
+# would corrupt the manifest.
 deploy_contract() {
     local contract_name=$1
     local wasm_path="$PROJECT_ROOT/target/wasm32v1-none/release/${contract_name}.wasm"
     
-    echo "${YELLOW}Deploying $contract_name...${NC}"
+    echo "${YELLOW}Deploying $contract_name...${NC}" >&2
     
     if [ ! -f "$wasm_path" ]; then
-        echo "${RED}❌ WASM file not found: $wasm_path${NC}"
+        echo "${RED}❌ WASM file not found: $wasm_path${NC}" >&2
         return 1
     fi
     
-    local contract_id=$(stellar contract deploy \
+    local deploy_output
+    if ! deploy_output=$(stellar contract deploy \
         --wasm "$wasm_path" \
         --source "$DEPLOYER_IDENTITY" \
-        --network "$NETWORK" 2>&1)
-    
-    if [ $? -eq 0 ]; then
-        echo "${GREEN}✓ $contract_name deployed: $contract_id${NC}"
-        echo "$contract_id"
-        return 0
-    else
-        echo "${RED}❌ Failed to deploy $contract_name${NC}"
-        echo "$contract_id"
+        --network "$NETWORK" 2>&1); then
+        echo "${RED}❌ Failed to deploy $contract_name${NC}" >&2
+        echo "$deploy_output" >&2
         return 1
     fi
+
+    # Extract the raw contract ID (last non-empty line) from the CLI output.
+    local contract_id
+    contract_id=$(printf '%s\n' "$deploy_output" | awk 'NF { line = $0 } END { print line }')
+
+    if [ -z "$contract_id" ]; then
+        echo "${RED}❌ Failed to deploy $contract_name: no contract ID returned${NC}" >&2
+        return 1
+    fi
+
+    echo "${GREEN}✓ $contract_name deployed: $contract_id${NC}" >&2
+    echo "$contract_id"
+    return 0
 }
 
 # Deploy contracts in order, building the manifest in a temp file first.
@@ -170,8 +182,17 @@ for i in "${!CONTRACTS[@]}"; do
     contract_id=$(deploy_contract "$contract")
 
     if [ $? -ne 0 ]; then
-        echo "${RED}❌ Deployment failed for $contract${NC}"
-        echo "${RED}   $OUTPUT_FILE was left untouched.${NC}"
+        echo "${RED}❌ Deployment failed for $contract${NC}" >&2
+        echo "${RED}   $OUTPUT_FILE was left untouched.${NC}" >&2
+        exit 1
+    fi
+
+    # Issue #150: guard against any stray status text sneaking into the
+    # captured ID. A valid Stellar StrKey contract ID is a single line of
+    # base32 characters (C... for contracts, 56 chars).
+    if ! printf '%s' "$contract_id" | grep -Eq '^[A-Z2-7]{56}$'; then
+        echo "${RED}❌ Invalid contract ID captured for $contract: '$contract_id'${NC}" >&2
+        echo "${RED}   $OUTPUT_FILE was left untouched.${NC}" >&2
         exit 1
     fi
 
@@ -196,6 +217,20 @@ done
     echo "  }"
     echo "}"
 } > "$TMP_OUTPUT_FILE"
+
+# Issue #150: validate the generated manifest is parseable JSON containing
+# exactly the expected contracts with valid StrKey IDs before publishing it.
+if command -v jq &> /dev/null; then
+    if ! jq -e '.contracts | length == 6' "$TMP_OUTPUT_FILE" > /dev/null 2>&1; then
+        echo "${RED}❌ Generated manifest failed JSON validation: $TMP_OUTPUT_FILE${NC}" >&2
+        exit 1
+    fi
+    if ! jq -e '.contracts | to_entries | all(.value | test("^[A-Z2-7]{56}$"))' "$TMP_OUTPUT_FILE" > /dev/null 2>&1; then
+        echo "${RED}❌ Generated manifest contains invalid contract IDs: $TMP_OUTPUT_FILE${NC}" >&2
+        exit 1
+    fi
+fi
+
 mv "$TMP_OUTPUT_FILE" "$OUTPUT_FILE"
 trap - EXIT
 

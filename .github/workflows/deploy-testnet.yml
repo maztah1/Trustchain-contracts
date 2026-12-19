@@ -67,14 +67,15 @@ jobs:
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
     - name: Install Stellar CLI
-      # Pinned to the same version documented in docs/DEPLOYMENT.md so a
-      # fresh stellar-cli release can't silently change deploy behavior
-      # between runs of this workflow (#99).
+      # Pinned to a Soroban SDK 28 compatible release (>= 25.2.0) so the
+      # contract build path matches CI and release workflows (#199).
       run: |
-        cargo install --locked stellar-cli --version 21.5.0 --features opt
+        cargo install --locked stellar-cli --version 25.2.0 --features opt
 
     - name: Build Contracts
-      run: cargo build --locked --target wasm32v1-none --release
+      # soroban-sdk v28 requires `stellar contract build` rather than a direct
+      # `cargo build --target wasm32v1-none` invocation (#199).
+      run: stellar contract build --locked
 
     - name: Optimize WASM
       run: |
@@ -115,4 +116,3 @@ jobs:
         name: deployment-info
         path: contract-ids-*.json
         if-no-files-found: error
-

@@ -8,6 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  STELLAR_CLI_VERSION: "25.2.0"
 
 # All jobs only read the repository; the Codecov upload uses tokenless
 # same-repo upload and needs no extra scope (#244).
@@ -32,14 +33,24 @@ jobs:
     - name: Cache dependencies
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
+    - name: Install Stellar CLI
+      run: |
+        curl -fsSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o stellar-cli.tar.gz
+        tar -xzf stellar-cli.tar.gz
+        sudo mv stellar /usr/local/bin/
+        stellar --version
+
     - name: Check formatting
       run: cargo fmt --all -- --check
 
-    - name: Run Clippy (Linter)
-      run: cargo clippy --locked --all-targets --all-features --target wasm32v1-none -- -D warnings && cargo clippy --locked --workspace --all-targets -- -D warnings
+    - name: Run Clippy (WASM library targets)
+      run: cargo clippy --locked --lib --no-default-features --target wasm32v1-none -- -D warnings
+
+    - name: Run Clippy (Native all targets)
+      run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
     - name: Build Contracts (WASM)
-      run: cargo build --locked --target wasm32v1-none --release
+      run: stellar contract build --locked
 
     - name: Enforce WASM size budgets
       run: |
@@ -120,7 +131,7 @@ jobs:
 
     - name: Test SDK
       working-directory: sdk/typescript
-      run: npm test
+      run: npm test -- --passWithNoTests=false
 
     - name: Type check SDK
       working-directory: sdk/typescript

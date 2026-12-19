@@ -19,6 +19,8 @@ pub enum DataKey {
     PendingEscrowContract,
     /// Trusted swap-router contract used by `execute_settlement_swap`.
     SwapRouter,
+    /// Queued swap-router rotation awaiting timelock confirmation (Issue #257).
+    PendingSwapRouter,
     /// Per-driver preferred payout asset recorded via
     /// `set_driver_preference` (Issue #459).
     DriverPreference(Address),
@@ -176,6 +178,12 @@ impl SettlementContract {
     /// The router must implement `swap_exact_tokens_for_tokens` with the
     /// argument and return-value contract used by `execute_settlement_swap`.
     ///
+    /// Issue #257: the router is validated against self, admin, and escrow
+    /// addresses. Initial configuration (while `SwapRouter` is unset) applies
+    /// immediately; rotating an already-configured router queues a
+    /// `PendingPeerContractChange` that must be confirmed after
+    /// `PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS`.
+    ///
     /// Emits `swap_router_updated` with actor, old router, and new router so
     /// off-chain monitors can observe every routing change without polling
     /// storage (Issue #132).
@@ -184,7 +192,45 @@ impl SettlementContract {
         if !shared_types::is_admin(&env, &admin) {
             panic_with_error!(&env, TrustchainError::Unauthorized);
         }
+        // Issue #257: reject self-referential and role-colliding router addresses.
+        if router == env.current_contract_address() || router == admin {
+            panic_with_error!(&env, TrustchainError::InvalidAddress);
+        }
+        if let Some(escrow) = env
+            .storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::EscrowContract)
+        {
+            if router == escrow {
+                panic_with_error!(&env, TrustchainError::InvalidAddress);
+            }
+        }
         let old_router: Option<Address> = env.storage().instance().get(&DataKey::SwapRouter);
+        if old_router.is_some() {
+            // Rotating an active router: queue a timelocked proposal instead of
+            // overwriting immediately.
+            let activates_at = env
+                .ledger()
+                .timestamp()
+                .saturating_add(shared_types::PEER_CONTRACT_CHANGE_TIMELOCK_SECONDS);
+            env.storage().instance().set(
+                &DataKey::PendingSwapRouter,
+                &PendingPeerContractChange {
+                    address: router.clone(),
+                    proposed_by: admin.clone(),
+                    activates_at,
+                },
+            );
+            env.storage().instance().extend_ttl(
+                shared_types::ttl::LEDGER_TTL_THRESHOLD,
+                shared_types::ttl::LEDGER_TTL_EXTEND_TO,
+            );
+            env.events().publish(
+                (soroban_sdk::Symbol::new(&env, "swap_router_change_proposed"),),
+                (admin, router, activates_at),
+            );
+            return;
+        }
         env.storage().instance().set(&DataKey::SwapRouter, &router);
         env.storage().instance().extend_ttl(
             shared_types::ttl::LEDGER_TTL_THRESHOLD,
@@ -198,6 +244,62 @@ impl SettlementContract {
                 new_router: router,
             },
         );
+    }
+
+    /// Confirm a queued swap-router rotation once its timelock has elapsed.
+    pub fn confirm_swap_router(env: Env) {
+        let pending: PendingPeerContractChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingSwapRouter)
+            .unwrap_or_else(|| panic_with_error!(&env, TrustchainError::NoPendingContractChange));
+        if env.ledger().timestamp() < pending.activates_at {
+            panic_with_error!(&env, TrustchainError::ContractChangeTimelockNotElapsed);
+        }
+        let old_router: Option<Address> = env.storage().instance().get(&DataKey::SwapRouter);
+        env.storage()
+            .instance()
+            .set(&DataKey::SwapRouter, &pending.address);
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingSwapRouter);
+        env.storage().instance().extend_ttl(
+            shared_types::ttl::LEDGER_TTL_THRESHOLD,
+            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.events().publish(
+            (shared_types::events::swap_router_updated(&env),),
+            SwapRouterUpdatedEvent {
+                admin: pending.proposed_by,
+                old_router,
+                new_router: pending.address,
+            },
+        );
+    }
+
+    /// Cancel a pending swap-router rotation before confirmation. Admin only.
+    pub fn cancel_swap_router_change(env: Env, admin: Address) {
+        admin.require_auth();
+        if !shared_types::is_admin(&env, &admin) {
+            panic_with_error!(&env, TrustchainError::Unauthorized);
+        }
+        if !env.storage().instance().has(&DataKey::PendingSwapRouter) {
+            panic_with_error!(&env, TrustchainError::NoPendingContractChange);
+        }
+        env.storage().instance().remove(&DataKey::PendingSwapRouter);
+        env.storage().instance().extend_ttl(
+            shared_types::ttl::LEDGER_TTL_THRESHOLD,
+            shared_types::ttl::LEDGER_TTL_EXTEND_TO,
+        );
+        env.events().publish(
+            (soroban_sdk::Symbol::new(&env, "swap_router_change_cancelled"),),
+            (admin,),
+        );
+    }
+
+    /// Inspect the pending swap-router rotation, if any.
+    pub fn get_pending_swap_router(env: Env) -> Option<PendingPeerContractChange> {
+        env.storage().instance().get(&DataKey::PendingSwapRouter)
     }
 
     /// Get the configured swap-router contract.
@@ -224,4 +326,16 @@ impl SettlementContract {
         driver.require_auth();
         if !is_token_contrac
 
-/* … truncated 2499 chars — edit only what you need near the top … */
+    /// Validates the preference token with `is_token_contract()` before anything is
+    /// persisted, and anything else (an account address, a missing contract,
+    /// or a non-token contract) is rejected with `InvalidPreferenceToken`, so
+    /// a bad preference can never make later payouts revert.
+    ///
+    /// Emits `driver_preference_updated` so indexers can track preference
+    /// changes (Issue #589).
+    pub fn set_driver_preference(env: Env, driver: Address, to_token: Address) {
+        driver.require_auth();
+        if !is_token_contract(&env, &to_token) {
+            panic_with_error!(&env, SettlementError::InvalidPreferenceToken);
+        }
+

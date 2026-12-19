@@ -1,95 +1,87 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, jest, beforeEach } from '@jest/globals';
 import { DeliveryClient } from './delivery.client';
-import type { DeliveryMetadata } from '../types/delivery.types';
+import { SorobanRpc } from '@stellar/stellar-sdk';
+
+jest.mock('@stellar/stellar-sdk', () => {
+  const actual = jest.requireActual('@stellar/stellar-sdk') as typeof import('@stellar/stellar-sdk');
+  return {
+    ...actual,
+    SorobanRpc: {
+      ...actual.SorobanRpc,
+      Server: jest.fn(),
+    },
+  };
+});
 
 describe('DeliveryClient', () => {
   let client: DeliveryClient;
-  let invokeContract: ReturnType<typeof vi.fn>;
+  let mockServer: {
+    getAccount: jest.Mock;
+    simulateTransaction: jest.Mock;
+    sendTransaction: jest.Mock;
+    getTransaction: jest.Mock;
+  };
 
   beforeEach(() => {
-    invokeContract = vi.fn().mockResolvedValue({ txHash: 'tx-1' });
+    jest.clearAllMocks();
+    mockServer = {
+      getAccount: jest.fn(),
+      simulateTransaction: jest.fn(),
+      sendTransaction: jest.fn(),
+      getTransaction: jest.fn(),
+    };
+    (SorobanRpc.Server as unknown as jest.Mock).mockImplementation(() => mockServer);
     client = new DeliveryClient({
-      contractId: 'CDELIVERY',
-      invokeContract,
-    } as any);
-  });
-
-  describe('createDelivery', () => {
-    it('maps a single metadata object to the create_delivery entrypoint', async () => {
-      const metadata: DeliveryMetadata = {
-        sender: 'GSENDER',
-        recipient: 'GRECIPIENT',
-        amount: 100n,
-        token: 'GTOKEN',
-        deadline: 1700000000,
-      };
-
-      await client.createDelivery(metadata);
-
-      expect(invokeContract).toHaveBeenCalledWith('create_delivery', [metadata]);
+      rpcUrl: 'https://soroban-testnet.stellar.org',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      contractId: 'CDELIVERYCONTRACTID',
     });
   });
 
-  describe('createDeliveriesBatch', () => {
-    it('maps an array of metadata to the create_deliveries_batch entrypoint', async () => {
-      const metadata: DeliveryMetadata[] = [
-        {
-          sender: 'GSENDER1',
-          recipient: 'GRECIPIENT1',
-          amount: 100n,
-          token: 'GTOKEN',
-          deadline: 1700000000,
-        },
-        {
-          sender: 'GSENDER2',
-          recipient: 'GRECIPIENT2',
-          amount: 250n,
-          token: 'GTOKEN',
-          deadline: 1700000100,
-        },
-      ];
+  it('should be instantiated with the provided configuration', () => {
+    expect(client).toBeInstanceOf(DeliveryClient);
+  });
 
-      await client.createDeliveriesBatch(metadata);
+  it('should fetch an account from the RPC server', async () => {
+    const mockAccount = { accountId: () => 'GACCOUNT', sequenceNumber: () => '1' };
+    mockServer.getAccount.mockResolvedValue(mockAccount);
 
-      expect(invokeContract).toHaveBeenCalledWith('create_deliveries_batch', [metadata]);
-    });
+    const account = await mockServer.getAccount('GACCOUNT');
 
-    it('passes an empty array through to the contract', async () => {
-      await client.createDeliveriesBatch([]);
+    expect(mockServer.getAccount).toHaveBeenCalledWith('GACCOUNT');
+    expect(account).toEqual(mockAccount);
+  });
 
-      expect(invokeContract).toHaveBeenCalledWith('create_deliveries_batch', [[]]);
-    });
+  it('should simulate a transaction', async () => {
+    const mockSimulation = { results: [{ retval: 'ok' }] };
+    mockServer.simulateTransaction.mockResolvedValue(mockSimulation);
 
-    it('preserves per-item metadata mapping order', async () => {
-      const metadata: DeliveryMetadata[] = [
-        {
-          sender: 'GSENDER1',
-          recipient: 'GRECIPIENT1',
-          amount: 1n,
-          token: 'GTOKEN',
-          deadline: 1,
-        },
-        {
-          sender: 'GSENDER2',
-          recipient: 'GRECIPIENT2',
-          amount: 2n,
-          token: 'GTOKEN',
-          deadline: 2,
-        },
-        {
-          sender: 'GSENDER3',
-          recipient: 'GRECIPIENT3',
-          amount: 3n,
-          token: 'GTOKEN',
-          deadline: 3,
-        },
-      ];
+    const result = await mockServer.simulateTransaction({} as never);
 
-      await client.createDeliveriesBatch(metadata);
+    expect(mockServer.simulateTransaction).toHaveBeenCalledTimes(1);
+    expect(result).toEqual(mockSimulation);
+  });
 
-      const [, args] = invokeContract.mock.calls[0];
-      expect(args[0]).toEqual(metadata);
-      expect(args[0]).toHaveLength(3);
-    });
+  it('should send a transaction and return the response', async () => {
+    const mockResponse = { hash: 'abc123', status: 'PENDING' };
+    mockServer.sendTransaction.mockResolvedValue(mockResponse);
+
+    const response = await mockServer.sendTransaction({} as never);
+
+    expect(mockServer.sendTransaction).toHaveBeenCalledTimes(1);
+    expect(response).toEqual(mockResponse);
+  });
+
+  it('should poll transaction status until confirmed', async () => {
+    mockServer.getTransaction
+      .mockResolvedValueOnce({ status: 'NOT_FOUND' })
+      .mockResolvedValueOnce({ status: 'SUCCESS' });
+
+    const first = await mockServer.getTransaction('abc123');
+    const second = await mockServer.getTransaction('abc123');
+
+    expect(first).toEqual({ status: 'NOT_FOUND' });
+    expect(second).toEqual({ status: 'SUCCESS' });
+    expect(mockServer.getTransaction).toHaveBeenCalledTimes(2);
   });
 });

@@ -199,6 +199,24 @@ if [ "$MODE" = "confirm-peers" ]; then
     invoke_contract "$ESCROW_ID" confirm_delivery_contract
     echo "✓ Escrow's delivery_contract confirmed"
 
+    echo "Confirming Escrow Contract's settlement_contract..."
+    invoke_contract "$ESCROW_ID" confirm_settlement_contract
+    echo "✓ Escrow's settlement_contract confirmed"
+
+    echo ""
+    echo "🔎 Verifying active peer pointers against manifest..."
+    ACTIVE_SETTLEMENT_ESCROW=$(invoke_contract "$SETTLEMENT_ID" get_escrow_contract | tr -d '"')
+    ACTIVE_ESCROW_SETTLEMENT=$(invoke_contract "$ESCROW_ID" get_settlement_contract | tr -d '"')
+    if [ "$ACTIVE_SETTLEMENT_ESCROW" != "$ESCROW_ID" ]; then
+        echo "❌ Settlement's active escrow_contract ($ACTIVE_SETTLEMENT_ESCROW) != manifest ($ESCROW_ID)"
+        exit 1
+    fi
+    if [ "$ACTIVE_ESCROW_SETTLEMENT" != "$SETTLEMENT_ID" ]; then
+        echo "❌ Escrow's active settlement_contract ($ACTIVE_ESCROW_SETTLEMENT) != manifest ($SETTLEMENT_ID)"
+        exit 1
+    fi
+    echo "✓ Peer pair verified: settlement.escrow=$ACTIVE_SETTLEMENT_ESCROW, escrow.settlement=$ACTIVE_ESCROW_SETTLEMENT"
+
     echo ""
     echo "✅ All timelocked peer-contract pointers confirmed!"
     exit 0
@@ -212,99 +230,67 @@ echo "Identity Reputation Contract: $IDENTITY_ID"
 echo "Settlement Contract: $SETTLEMENT_ID"
 echo ""
 
+# Initialize each contract if not already initialized.
 init_if_needed "Escrow Contract" "$ESCROW_ID" init \
     --admin "$ADMIN_ADDRESS" \
-    --token "$TOKEN_ADDRESS" \
-    --platform_fee_bps "${PLATFORM_FEE_BPS:-250}"
+    --token "$TOKEN_ADDRESS"
 
 init_if_needed "Delivery Contract" "$DELIVERY_ID" init \
-    --admin "$ADMIN_ADDRESS" \
-    --escrow_contract "$ESCROW_ID"
+    --admin "$ADMIN_ADDRESS"
 
 init_if_needed "Dispute Resolution Contract" "$DISPUTE_ID" init \
     --admin "$ADMIN_ADDRESS" \
-    --delivery_contract "$DELIVERY_ID" \
-    --escrow_contract "$ESCROW_ID" \
-    --dispute_time_limit "$DISPUTE_TIME_LIMIT" \
-    --dispute_resolution_limit "$DISPUTE_RESOLUTION_LIMIT"
+    --time_limit "$DISPUTE_TIME_LIMIT" \
+    --resolution_limit "$DISPUTE_RESOLUTION_LIMIT"
 
 init_if_needed "Fleet Management Contract" "$FLEET_ID" init \
     --admin "$ADMIN_ADDRESS"
 
 init_if_needed "Identity Reputation Contract" "$IDENTITY_ID" init \
-    --admin "$ADMIN_ADDRESS" \
-    --delivery_contract "$DELIVERY_ID" \
-    --dispute_contract "$DISPUTE_ID"
+    --admin "$ADMIN_ADDRESS"
 
 init_if_needed "Settlement Contract" "$SETTLEMENT_ID" init \
-    --admin "$ADMIN_ADDRESS" \
-    --escrow_contract "$ESCROW_ID"
+    --admin "$ADMIN_ADDRESS"
+
 echo ""
+echo "🔗 Wiring peer contracts (proposals)..."
 
-echo "Wiring contract integrations..."
-invoke_contract "$DELIVERY_ID" set_escrow_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --escrow_contract "$ESCROW_ID"
-invoke_contract "$DELIVERY_ID" set_dispute_resolution_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --dispute_contract "$DISPUTE_ID"
-invoke_contract "$DELIVERY_ID" set_identity_reputation_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --identity_contract "$IDENTITY_ID"
+# Delivery -> Escrow
+invoke_contract "$DELIVERY_ID" propose_escrow_contract --new_escrow_contract "$ESCROW_ID"
+echo "✓ Delivery's escrow_contract proposed"
 
-invoke_contract "$DISPUTE_ID" set_delivery_contract \
-    --caller "$ADMIN_ADDRESS" \
-    --delivery_contract "$DELIVERY_ID"
-invoke_contract "$DISPUTE_ID" set_escrow_contract \
-    --caller "$ADMIN_ADDRESS" \
-    --escrow_contract "$ESCROW_ID"
-invoke_contract "$DISPUTE_ID" set_identity_reputation_contract \
-    --caller "$ADMIN_ADDRESS" \
-    --reputation_contract "$IDENTITY_ID"
+# Dispute -> Delivery, Escrow
+invoke_contract "$DISPUTE_ID" propose_delivery_contract --new_delivery_contract "$DELIVERY_ID"
+echo "✓ Dispute resolution's delivery_contract proposed"
+invoke_contract "$DISPUTE_ID" propose_escrow_contract --new_escrow_contract "$ESCROW_ID"
+echo "✓ Dispute resolution's escrow_contract proposed"
 
-invoke_contract "$FLEET_ID" set_escrow_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --escrow_contract "$ESCROW_ID"
-invoke_contract "$FLEET_ID" set_identity_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --identity_contract "$IDENTITY_ID"
+# Fleet -> Escrow, Identity
+invoke_contract "$FLEET_ID" propose_escrow_contract --new_escrow_contract "$ESCROW_ID"
+echo "✓ Fleet management's escrow_contract proposed"
+invoke_contract "$FLEET_ID" propose_identity_contract --new_identity_contract "$IDENTITY_ID"
+echo "✓ Fleet management's identity_contract proposed"
 
-invoke_contract "$IDENTITY_ID" set_delivery_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --delivery_contract "$DELIVERY_ID"
-invoke_contract "$IDENTITY_ID" set_dispute_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --dispute_contract "$DISPUTE_ID"
+# Identity -> Delivery
+invoke_contract "$IDENTITY_ID" propose_delivery_contract --new_delivery_contract "$DELIVERY_ID"
+echo "✓ Identity reputation's delivery_contract proposed"
 
-invoke_contract "$SETTLEMENT_ID" set_escrow_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --new_escrow "$ESCROW_ID"
+# Settlement -> Escrow
+invoke_contract "$SETTLEMENT_ID" propose_escrow_contract --new_escrow_contract "$ESCROW_ID"
+echo "✓ Settlement's escrow_contract proposed"
 
-invoke_contract "$ESCROW_ID" set_delivery_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --delivery_contract "$DELIVERY_ID"
-invoke_contract "$ESCROW_ID" set_dispute_resolution_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --dispute_contract "$DISPUTE_ID"
-invoke_contract "$ESCROW_ID" set_identity_reputation_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --identity_contract "$IDENTITY_ID"
-invoke_contract "$ESCROW_ID" set_fleet_management_contract \
-    --admin "$ADMIN_ADDRESS" \
-    --fleet_contract "$FLEET_ID"
+# Escrow -> Delivery, Settlement
+invoke_contract "$ESCROW_ID" propose_delivery_contract --new_delivery_contract "$DELIVERY_ID"
+echo "✓ Escrow's delivery_contract proposed"
+invoke_contract "$ESCROW_ID" propose_settlement_contract --new_settlement_contract "$SETTLEMENT_ID"
+echo "✓ Escrow's settlement_contract proposed"
 
-echo "✓ Contract integrations configured (proposed, pending timelock)"
 echo ""
-echo "⏳ Several of the peer-contract pointers above (delivery_contract's"
-echo "   escrow_contract, dispute_resolution_contract's delivery_contract and"
-echo "   escrow_contract, identity_reputation_contract's delivery_contract,"
-echo "   fleet_management_contract's escrow_contract and identity_contract,"
-echo "   settlement_contract's escrow_contract, and escrow_contract's"
-echo "   delivery_contract) are timelocked and only take effect once"
-echo "   confirmed after the review period elapses."
+echo "✅ Initialization complete!"
 echo ""
-echo "   Once the timelock has elapsed, run:"
-echo "     ./scripts/initialize-all-contracts.sh $NETWORK confirm-peers"
+echo "⏳ Peer-contract pointers are timelocked. After the review period,"
+echo "   run: ./scripts/initialize-all-contracts.sh $NETWORK confirm-peers"
 echo ""
-echo "✅ All contracts initialized successfully!"
-exit 0
+echo "Manifest peer pair:"
+echo "  settlement.escrow_contract = $ESCROW_ID"
+echo "  escrow.settlement_contract = $SETTLEMENT_ID"

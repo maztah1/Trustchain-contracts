@@ -12,6 +12,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned Stellar CLI: soroban-sdk v28 requires `stellar contract build`
+  # (CLI 25.2.0+) instead of a direct `cargo build` (#199).
+  STELLAR_CLI_VERSION: 25.2.0
 
 jobs:
   create_release:
@@ -32,6 +35,13 @@ jobs:
       uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       with:
         targets: wasm32v1-none
+
+    - name: Install Stellar CLI
+      run: |
+        set -euo pipefail
+        curl -fsSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+          | tar -xz -C /usr/local/bin
+        stellar --version
 
     - name: Validate tag matches crate versions
       run: |
@@ -75,7 +85,9 @@ jobs:
       run: cargo test --locked --verbose
 
     - name: Build Release Contracts
-      run: cargo build --locked --target wasm32v1-none --release
+      # soroban-sdk v28 rejects a direct `cargo build`; use the pinned
+      # Stellar CLI contract build path with lockfile enforcement (#199).
+      run: stellar contract build --locked --release
 
     - name: Optimize WASM
       run: |
